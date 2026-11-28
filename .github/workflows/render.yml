@@ -1,0 +1,25 @@
+name: render
+# Opens a website in a real browser, reads every page after its scripts have run, and sends the pages back to Lara Estate.
+# Started by the Lara Estate server (workflow_dispatch). Nothing secret is passed as an input: the worker proves itself with an HMAC of the job id.
+on:
+  workflow_dispatch:
+    inputs:
+      job:       { description: "job id", required: true }
+      site:      { description: "website address", required: true }
+      max_pages: { description: "page limit", required: false, default: "40" }
+      callback:  { description: "where the pages are sent", required: true }
+jobs:
+  render:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    container: mcr.microsoft.com/playwright:v1.49.1-jammy
+    steps:
+      - uses: actions/checkout@v4
+      - run: npm install --no-audit --no-fund
+      - run: node render.mjs
+        env:
+          JOB: ${{ inputs.job }}
+          SITE_URL: ${{ inputs.site }}
+          MAX_PAGES: ${{ inputs.max_pages }}
+          CALLBACK: ${{ inputs.callback }}
+          RENDER_KEY: ${{ secrets.RENDER_KEY }}
