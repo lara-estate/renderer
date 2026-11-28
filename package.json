@@ -1,1 +1,1 @@
-{ "name": "lara-estate-renderer", "private": true, "type": "module", "dependencies": { "playwright": "1.49.1" } }
+{ "name": "lara-estate-renderer", "private": true, "type": "module", "dependencies": { "playwright": "1.65.1" } }

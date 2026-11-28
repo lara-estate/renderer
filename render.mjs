@@ -1,13 +1,46 @@
 // Lara Estate renderer: a polite browser crawler for websites that build their pages with JavaScript.
 // It never logs in, only reads public pages on the customer's own site, honours robots.txt, and sends each rendered page to the server.
+// Security: the run's only input is a job id; the site comes from our server (so public run logs show nothing about the customer);
+// the callback address is fixed here; every address the browser or the sitemap reader wants to reach must be a public one
+// (the workflow also firewalls private networks for this process); the logs carry counts only, never addresses.
 import { chromium } from "playwright";
 import crypto from "node:crypto";
 import zlib from "node:zlib";
+import dns from "node:dns/promises";
+import net from "node:net";
 
-const { JOB, SITE_URL, CALLBACK, RENDER_KEY } = process.env;
-const MAX = Math.min(60, Math.max(1, parseInt(process.env.MAX_PAGES || "40", 10) || 40));
-if (!JOB || !SITE_URL || !CALLBACK || !RENDER_KEY) { console.error("missing settings"); process.exit(2); }
+const CALLBACK = "https://hnxekipminodtplxhhvr.supabase.co/functions/v1/public/v1/render";
+const { JOB, RENDER_KEY } = process.env;
+if (!/^[0-9a-f-]{36}$/.test(JOB || "") || !RENDER_KEY) { console.error("missing settings"); process.exit(2); }
 const sig = crypto.createHmac("sha256", RENDER_KEY).update(JOB).digest("hex");
+let SITE_URL = "", MAX = 40;
+
+// --- public-destination guard
+function privateIp(ip) {
+  if (net.isIPv4(ip)) { const [a, b] = ip.split(".").map(Number); return a === 0 || a === 10 || a === 127 || (a === 100 && b >= 64 && b <= 127) || (a === 169 && b === 254) || (a === 172 && b >= 16 && b <= 31) || (a === 192 && (b === 168 || b === 0)) || (a === 198 && (b === 18 || b === 19)) || (a === 168 && b === 63) || a >= 224; }
+  const x = ip.toLowerCase(); if (/^::ffff:\d+\.\d+\.\d+\.\d+$/.test(x)) return privateIp(x.slice(7));
+  return x.startsWith("::") || x.startsWith("64:ff9b:") || x.startsWith("fc") || x.startsWith("fd") || x.startsWith("fe8") || x.startsWith("fe9") || x.startsWith("fea") || x.startsWith("feb") || x.startsWith("ff");
+}
+const hostCache = new Map();
+function publicUrl(u) {
+  let x; try { x = new URL(u); } catch { return Promise.resolve(false); }
+  if (!/^https?:$/.test(x.protocol)) return Promise.resolve(false);
+  const h = x.hostname.replace(/^\[|\]$/g, "").toLowerCase();
+  if (h === "localhost" || /\.(localhost|local|internal|lan|home|corp)$/.test(h) || !h.includes(".") && !net.isIP(h)) return Promise.resolve(false);
+  if (net.isIP(h)) return Promise.resolve(!privateIp(h));
+  if (!hostCache.has(h)) hostCache.set(h, dns.lookup(h, { all: true }).then((a) => a.length > 0 && a.every((r) => !privateIp(r.address))).catch(() => false));
+  return hostCache.get(h);
+}
+// fetch that checks every hop of a redirect chain
+async function safeFetch(u, opts = {}) {
+  for (let hop = 0; hop < 5; hop++) {
+    if (!(await publicUrl(u))) throw new Error("address refused");
+    const r = await fetch(u, { ...opts, redirect: "manual" });
+    if (r.status >= 300 && r.status < 400 && r.headers.get("location")) { u = new URL(r.headers.get("location"), u).href; continue; }
+    return r;
+  }
+  throw new Error("too many redirects");
+}
 const UA = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36 LaraEstateBot/1.0";
 const SLD = new Set(["com", "co", "org", "net", "gov", "edu", "ac"]);
 const baseDomain = (h) => { const p = h.toLowerCase().split("."); const n = p.length; return n <= 2 ? p.join(".") : (p[n - 1].length === 2 && SLD.has(p[n - 2]) ? p.slice(-3) : p.slice(-2)).join("."); };
@@ -18,15 +51,15 @@ async function post(route, body, headers = {}) {
   for (let i = 0; i < 3; i++) {
     try {
       const r = await fetch(CALLBACK + route, { method: "POST", headers: { "x-job": JOB, "x-sig": sig, ...headers }, body });
-      if (r.ok) return true; log("callback", route, "->", r.status, (await r.text()).slice(0, 120));
+      if (r.ok) return true; log("callback", route, "->", r.status);
       if (r.status === 401 || r.status === 403 || r.status === 410) return false;
-    } catch (e) { log("callback error", String(e.message).slice(0, 100)); }
+    } catch (e) { log("callback error"); }
     await sleep(1500 * (i + 1));
   }
   return false;
 }
 
-let origin = new URL(SITE_URL).origin; const startHost = new URL(SITE_URL).hostname;
+let origin = "", startHost = "";
 const seen = new Set(), queue = [], skipped = []; let sent = 0;
 const keyOf = (u) => { const x = new URL(u); x.hash = ""; return x.origin + (x.pathname.replace(/\/+$/, "") || "/") + x.search; };
 const SKIP_EXT = /\.(?:jpe?g|png|gif|webp|svg|avif|pdf|zip|mp4|mp3|css|js|ico|woff2?|xml|txt|json|docx?|xlsx?|pptx?)$/i;
@@ -43,7 +76,7 @@ function add(u, front = false) {
 let disallow = []; const maps = [];
 async function readRobots() {
   try {
-    const r = await fetch(origin + "/robots.txt", { headers: { "User-Agent": UA } }); if (!r.ok) return; const t = await r.text(); let on = false;
+    const r = await safeFetch(origin + "/robots.txt", { headers: { "User-Agent": UA } }); if (!r.ok) return; const t = await r.text(); let on = false;
     for (const line of t.split(/\r?\n/)) { const l = line.replace(/#.*/, "").trim(); const m = /^([a-z-]+)\s*:\s*(.*)$/i.exec(l); if (!m) continue; const k = m[1].toLowerCase(), v = m[2].trim();
       if (k === "user-agent") on = v === "*"; else if (k === "disallow" && on && v) disallow.push(v); else if (k === "sitemap") maps.push(v); }
   } catch { /* none */ }
@@ -53,7 +86,7 @@ async function sitemapUrls() {
   const out = [], done = new Set(); const todo = [...maps, origin + "/sitemap.xml", origin + "/wp-sitemap.xml", origin + "/sitemap_index.xml"]; let n = 0;
   while (todo.length && n < 20) {
     const u = todo.shift(); if (done.has(u)) continue; done.add(u); n++;
-    try { const r = await fetch(u, { headers: { "User-Agent": UA } }); if (!r.ok) continue; const t = await r.text();
+    try { const r = await safeFetch(u, { headers: { "User-Agent": UA } }); if (!r.ok) continue; const t = await r.text();
       for (const m of t.matchAll(/<loc>\s*([^<\s]+)\s*<\/loc>/g)) { const loc = m[1].replace(/&amp;/g, "&"); if (/\.xml(\.gz)?(\?|$)/i.test(loc)) todo.push(loc); else out.push(loc); } } catch { /* skip */ }
   }
   return out;
@@ -87,6 +120,7 @@ async function visit(ctx, url) {
     await autoScroll(page); await page.waitForLoadState("networkidle", { timeout: 4000 }).catch(() => {}); await sleep(500);
     const final = page.url();
     if (baseDomain(new URL(final).hostname) !== baseDomain(startHost)) throw new Error("left the site");
+    if (!(await publicUrl(final))) throw new Error("address refused");
     const links = await page.$$eval("a[href]", (as) => as.map((a) => a.href));
     let html = await page.evaluate(SNAPSHOT);
     if (html.length > 2_500_000) html = html.slice(0, 2_500_000);
@@ -95,12 +129,26 @@ async function visit(ctx, url) {
 }
 
 async function main() {
-  log("render", SITE_URL, "max", MAX);
-  const browser = await chromium.launch({ args: ["--no-sandbox", "--disable-dev-shm-usage"] });
+  const jr = await fetch(CALLBACK + "/job", { method: "POST", headers: { "x-job": JOB, "x-sig": sig } }).catch(() => null);
+  const jj = jr && jr.ok ? await jr.json().catch(() => ({})) : {};
+  if (!jj.site || !/^https?:\/\//.test(jj.site)) { log("job not available"); return; }
+  SITE_URL = jj.site; MAX = Math.min(60, Math.max(1, parseInt(jj.maxPages, 10) || 40));
+  origin = new URL(SITE_URL).origin; startHost = new URL(SITE_URL).hostname;
+  if (!(await publicUrl(SITE_URL))) { await post("/done", JSON.stringify({ error: "private or internal address refused" }), { "content-type": "application/json" }); log("start address refused"); return; }
+  log("render start, max", MAX);
+  const browser = await chromium.launch({ args: ["--disable-dev-shm-usage"] });   // Chromium sandbox stays ON
   const ctx = await browser.newContext({ userAgent: UA, viewport: { width: 1440, height: 900 }, locale: "en-US", ignoreHTTPSErrors: false });
-  await ctx.route("**/*", (route) => { const t = route.request().resourceType(); return (t === "media" || t === "font" || t === "image") ? route.abort() : route.continue(); });
+  let refused = 0;
+  await ctx.route("**/*", async (route) => {
+    const rq = route.request(), t = rq.resourceType(), u = rq.url();
+    if (t === "media" || t === "font" || t === "image") return route.abort();
+    if (/^(data|blob):/.test(u)) return route.continue();
+    if (!(await publicUrl(u))) { refused++; return route.abort("blockedbyclient"); }
+    return route.continue();
+  });
+  await ctx.routeWebSocket(/.*/, (ws) => ws.close());                                  // pages are read, not used: no live connections
   // 1) the start page tells us the real address (www / no-www, language redirect)
-  const first = await visit(ctx, SITE_URL).catch((e) => { log("start page failed", e.message); return null; });
+  const first = await visit(ctx, SITE_URL).catch(() => { log("start page failed"); return null; });
   if (!first) { await post("/done", JSON.stringify({ error: "the website could not be opened in a browser" }), { "content-type": "application/json" }); await browser.close(); return; }
   origin = new URL(first.final).origin; seen.add(keyOf(first.final)); seen.add(keyOf(SITE_URL));
   await readRobots();
@@ -109,18 +157,18 @@ async function main() {
   const sm = await sitemapUrls(); log("sitemap urls", sm.length);
   let smDone = false;
   const t0 = Date.now();
-  while (sent < MAX && (queue.length || !smDone) && Date.now() - t0 < 9 * 60_000) {
+  while (sent < MAX && (queue.length || !smDone) && Date.now() - t0 < 8.5 * 60_000) {
     if (!queue.length && !smDone) { smDone = true; for (const u of sm) add(u); continue; }
     const batch = queue.splice(0, 2);
     await Promise.all(batch.map(async (u) => {
       if (sent >= MAX) return; if (blocked(u)) { skipped.push({ url: u, reason: "robots.txt" }); return; }
-      try { const res = await visit(ctx, u); if (await sendPage(res)) { log("page", sent, u.replace(origin, "")); for (const l of res.links) add(l); } }
-      catch (e) { skipped.push({ url: u, reason: String(e.message).slice(0, 80) }); log("skip", u.replace(origin, ""), String(e.message).slice(0, 60)); }
+      try { const res = await visit(ctx, u); if (await sendPage(res)) { log("page", sent); for (const l of res.links) add(l); } }
+      catch (e) { skipped.push({ url: u, reason: String(e.message).split("\n")[0].slice(0, 80) }); log("skip"); }
     }));
     await sleep(250);
   }
   await browser.close();
   await post("/done", JSON.stringify({ pages: sent, skipped: skipped.slice(0, 40) }), { "content-type": "application/json" });
-  log("done", sent, "pages,", skipped.length, "skipped");
+  log("done", sent, "pages,", skipped.length, "skipped,", refused, "requests refused");
 }
-main().catch(async (e) => { console.error(e); await post("/done", JSON.stringify({ error: String(e.message).slice(0, 200) }), { "content-type": "application/json" }); process.exit(1); });
+main().catch(async (e) => { console.error("render failed:", e && e.name); await post("/done", JSON.stringify({ error: String(e && e.message || e).split("\n")[0].slice(0, 200) }), { "content-type": "application/json" }); process.exit(1); });

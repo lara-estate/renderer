@@ -1,25 +1,50 @@
 name: render
-# Opens a website in a real browser, reads every page after its scripts have run, and sends the pages back to Lara Estate.
-# Started by the Lara Estate server (workflow_dispatch). Nothing secret is passed as an input: the worker proves itself with an HMAC of the job id.
+# Opens a website in a real browser, reads its pages after their scripts have run, and sends them back to Lara Estate.
+# Started by the Lara Estate server (workflow_dispatch) with ONE input: the job id. The worker asks the server which site to read,
+# proving itself with an HMAC of the job id, so this public run shows nothing about the customer.
 on:
   workflow_dispatch:
     inputs:
       job:       { description: "job id", required: true }
-      site:      { description: "website address", required: true }
-      max_pages: { description: "page limit", required: false, default: "40" }
-      callback:  { description: "where the pages are sent", required: true }
+      site:      { description: "unused (older server versions)", required: false }
+      max_pages: { description: "unused (older server versions)", required: false }
+      callback:  { description: "unused (ignored: the callback is fixed in render.mjs)", required: false }
+permissions: {}
 jobs:
   render:
-    runs-on: ubuntu-latest
-    timeout-minutes: 12
-    container: mcr.microsoft.com/playwright:v1.49.1-jammy
+    runs-on: ubuntu-24.04
+    timeout-minutes: 13
+    permissions:
+      contents: read
     steps:
-      - uses: actions/checkout@v4
-      - run: npm install --no-audit --no-fund
-      - run: node render.mjs
-        env:
-          JOB: ${{ inputs.job }}
-          SITE_URL: ${{ inputs.site }}
-          MAX_PAGES: ${{ inputs.max_pages }}
-          CALLBACK: ${{ inputs.callback }}
-          RENDER_KEY: ${{ secrets.RENDER_KEY }}
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with: { persist-credentials: false }
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with: { node-version: 22 }
+      - name: Install (exact versions from the lockfile)
+        env: { PLAYWRIGHT_BROWSERS_PATH: /opt/pw }
+        run: |
+          sudo mkdir -p /opt/pw && sudo chown "$USER" /opt/pw
+          npm ci --no-audit --no-fund
+          npx playwright install --with-deps chromium
+          sudo chmod -R a+rX /opt/pw
+      - name: Network guard (crawler user cannot reach private or cloud-internal networks)
+        run: |
+          sudo useradd -m -s /usr/sbin/nologin crawler
+          sudo mkdir -p /opt/renderer && sudo cp -r render.mjs package.json node_modules /opt/renderer/ && sudo chown -R crawler /opt/renderer
+          R="sudo iptables -A OUTPUT -m owner --uid-owner crawler"
+          $R -d 127.0.0.53 -p udp --dport 53 -j ACCEPT
+          $R -d 127.0.0.53 -p tcp --dport 53 -j ACCEPT
+          for n in 0.0.0.0/8 10.0.0.0/8 100.64.0.0/10 127.0.0.0/8 168.63.129.16/32 169.254.0.0/16 172.16.0.0/12 192.0.0.0/24 192.168.0.0/16 198.18.0.0/15 224.0.0.0/3; do $R -d $n -j REJECT; done
+          R6="sudo ip6tables -A OUTPUT -m owner --uid-owner crawler"
+          for n in ::1/128 ::/128 ::ffff:0:0/96 64:ff9b::/96 fc00::/7 fe80::/10 ff00::/8; do $R6 -d $n -j REJECT; done
+          sudo sysctl -q -w kernel.apparmor_restrict_unprivileged_userns=0   # lets Chromium use its own sandbox
+          if sudo -u crawler curl -s -m 4 -o /dev/null http://169.254.169.254/ ; then echo "guard FAILED"; exit 1; fi
+          if sudo -u crawler curl -s -m 4 -o /dev/null http://168.63.129.16/ ; then echo "guard FAILED"; exit 1; fi
+          sudo -u crawler curl -s -m 8 -o /dev/null -w "public internet: %{http_code}\n" https://hnxekipminodtplxhhvr.supabase.co/functions/v1/public/health
+          echo "network guard on"
+      - name: Read the site
+        env: { JOB: "${{ inputs.job }}", RENDER_KEY: "${{ secrets.RENDER_KEY }}" }
+        run: |
+          [[ "$JOB" =~ ^[0-9a-f-]{36}$ ]] || { echo "bad job id"; exit 2; }
+          cd /opt/renderer && sudo -u crawler env JOB="$JOB" RENDER_KEY="$RENDER_KEY" PLAYWRIGHT_BROWSERS_PATH=/opt/pw HOME=/home/crawler "$(command -v node)" render.mjs
