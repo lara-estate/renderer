@@ -1,6 +1,6 @@
 name: render
-# Opens a website in a real browser, reads its pages after their scripts have run, and sends them back to Lara Estate.
-# Started by the Lara Estate server (workflow_dispatch) with ONE input: the job id. The worker asks the server which site to read,
+# Opens a website in a real browser, reads its pages after their scripts have run, and sends them back to Mira Estate.
+# Started by the Mira Estate server (workflow_dispatch) with ONE input: the job id. The worker asks the server which site to read,
 # proving itself with an HMAC of the job id, so this public run shows nothing about the customer.
 on:
   workflow_dispatch:

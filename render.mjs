@@ -1,4 +1,4 @@
-// Lara Estate renderer: a polite browser crawler for websites that build their pages with JavaScript.
+// Mira Estate renderer: a polite browser crawler for websites that build their pages with JavaScript.
 // It never logs in, only reads public pages on the customer's own site, honours robots.txt, and sends each rendered page to the server.
 // Security: the run's only input is a job id; the site comes from our server (so public run logs show nothing about the customer);
 // the callback address is fixed here; every address the browser or the sitemap reader wants to reach must be a public one
@@ -41,7 +41,7 @@ async function safeFetch(u, opts = {}) {
   }
   throw new Error("too many redirects");
 }
-const UA = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36 LaraEstateBot/1.0";
+const UA = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36 MiraEstateBot/1.0";
 const SLD = new Set(["com", "co", "org", "net", "gov", "edu", "ac"]);
 const baseDomain = (h) => { const p = h.toLowerCase().split("."); const n = p.length; return n <= 2 ? p.join(".") : (p[n - 1].length === 2 && SLD.has(p[n - 2]) ? p.slice(-3) : p.slice(-2)).join("."); };
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -105,7 +105,7 @@ async function autoScroll(page) {
 // serialise the rendered page without scripts and styles (the server only needs the text, links and images)
 const SNAPSHOT = () => {
   // tell the server which elements the browser really displays as blocks (custom elements have no block meaning of their own)
-  document.querySelectorAll("body *").forEach((e) => { const d = getComputedStyle(e).display; if (/^(block|flex|grid|list-item|table|flow-root)/.test(d)) e.setAttribute("data-lara-b", "1"); });
+  document.querySelectorAll("body *").forEach((e) => { const d = getComputedStyle(e).display; if (/^(block|flex|grid|list-item|table|flow-root)/.test(d)) e.setAttribute("data-mira-b", "1"); });
   const root = document.documentElement.cloneNode(true);
   root.querySelectorAll("script,style,link[rel=stylesheet],noscript,iframe,svg,canvas,template,video,audio,object,embed").forEach((e) => e.remove());
   root.querySelectorAll("*").forEach((e) => { for (const a of [...e.attributes]) { if (a.name === "style" || a.name.startsWith("on") || (a.value && a.value.length > 1500 && !/^(?:href|src|data-src|data-lazy-src|srcset|content)$/.test(a.name))) e.removeAttribute(a.name); } });
